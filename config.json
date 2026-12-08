@@ -1,0 +1,12 @@
+{
+  "$comment": "Managed automatically when syncing with upstream. Do not edit by hand.",
+  "schema_version": 1,
+  "onboarding_type": "copied",
+  "action_type": "composite",
+  "upstream": {
+    "repository": "wimpysworld/nothing-but-nix",
+    "synced_tag": "v10",
+    "synced_commit": "687c797a730352432950c707ab493fcc951818d7",
+    "archived": false
+  }
+}
