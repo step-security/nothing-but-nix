@@ -5,8 +5,8 @@
   "action_type": "composite",
   "upstream": {
     "repository": "wimpysworld/nothing-but-nix",
-    "synced_tag": "v10",
-    "synced_commit": "687c797a730352432950c707ab493fcc951818d7",
+    "synced_tag": "v12",
+    "synced_commit": "b2574ec1cf1462bee0a34de0fb6ff11ad3c43cb2",
     "archived": false
   }
 }
