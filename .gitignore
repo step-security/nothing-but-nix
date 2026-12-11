@@ -1,3 +1,8 @@
+<<<<<<< 9dbc5a03eb981995897ee8746e3456292d774609
 .idea
 .vscode
 .DS_Store
+=======
+.direnv/
+result/
+>>>>>>> 39f32f05a4d62011f156602df3947a1a94f30437

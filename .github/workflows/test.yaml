@@ -7,7 +7,7 @@ on:
       - action.yml
 
 concurrency:
-  group: ${{ github.workflow }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions: {}
@@ -46,6 +46,30 @@ jobs:
           echo "Hello Nix" | nix run "https://flakehub.com/f/NixOS/nixpkgs/*#neo-cowsay"
           # Build a package to ensure the Nix store is functional
           nix build "https://flakehub.com/f/NixOS/nixpkgs/*#hello"
+      - name: Measure the compression of /nix
+        env:
+          HATCHET_PROTOCOL: ${{ matrix.hatchet-protocol }}
+          BTRFS_COMPRESSION: ${{ matrix.btrfs-compression || 'zstd:1' }}
+          RUNNER_LABEL: ${{ matrix.os }}
+        run: |
+          # compsize reads Btrfs extents through an ioctl that needs root, so
+          # build it as the runner user and run it with sudo. Warn and carry
+          # on when it cannot run.
+          if ! compsize_out="$(nix build --no-link --print-out-paths "https://flakehub.com/f/NixOS/nixpkgs/*#compsize")"; then
+            echo "::warning::Could not build compsize, so the compression of /nix is not measured"
+            exit 0
+          fi
+          if ! report="$(sudo "${compsize_out}/bin/compsize" -x /nix)"; then
+            echo "::warning::compsize could not read /nix, so the compression of /nix is not measured"
+            exit 0
+          fi
+          echo "${report}"
+          read -r perc disk_usage uncompressed _ < <(awk '$1 == "TOTAL" { print $2, $3, $4 }' <<< "${report}") || true
+          if [[ -z "${uncompressed:-}" ]]; then
+            echo "::warning::compsize printed no TOTAL line for /nix"
+            exit 0
+          fi
+          echo "compsize /nix (${HATCHET_PROTOCOL}, ${BTRFS_COMPRESSION}, ${RUNNER_LABEL}): disk usage ${disk_usage}, uncompressed ${uncompressed}, ${perc} of the uncompressed size" >> "${GITHUB_STEP_SUMMARY}"
   nix-quick-install:
     name: nix-quick-action (${{ matrix.hatchet-protocol }}) on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -81,7 +105,7 @@ jobs:
           # Build a package to ensure the Nix store is functional
           nix build "nixpkgs#hello"
   cachix-nix-action:
-    name: cachix-nix-action (${{ matrix.hatchet-protocol }}) on ${{ matrix.os }}
+    name: cachix-nix-action (${{ matrix.hatchet-protocol }}, edict ${{ matrix.nix-permission-edict }}) on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -113,4 +137,315 @@ jobs:
           nix --version
           echo "Hello Nix" | nix run "nixpkgs#neo-cowsay"
           # Build a package to ensure the Nix store is functional
-          nix build "nixpkgs#hello"          
+          nix build "nixpkgs#hello"
+  background-purge:
+    name: background purge (${{ matrix.hatchet-protocol }}) on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+        hatchet-protocol: [carve, cleave, rampage]
+      fail-fast: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          path: ./.github/actions/this
+      - name: Purge
+        uses: ./.github/actions/this
+        with:
+          hatchet-protocol: ${{ matrix.hatchet-protocol }}
+          witness-carnage: false
+      - name: Check TMPDIR
+        run: bash ./.github/actions/this/.github/scripts/check-tmpdir.sh
+      - uses: DeterminateSystems/determinate-nix-action@main
+      - name: Nix
+        run: |
+          nix --version
+          # Build a package whilst the purge runs in the background
+          nix build "https://flakehub.com/f/NixOS/nixpkgs/*#hello"
+      - name: Wait for the background purge
+        timeout-minutes: 11
+        run: |
+          expansion_dir="${HOME}/.expansion"
+          # The purge writes purge_seconds when it exits, after all_done on
+          # success. Check every 5 seconds for at most 10 minutes.
+          for _ in $(seq 1 120); do
+            if [[ -s "${expansion_dir}/purge_seconds" ]]; then
+              if [[ -e "${expansion_dir}/all_done" ]]; then
+                echo "The background purge finished in $(cat "${expansion_dir}/purge_seconds") seconds"
+                exit 0
+              fi
+              echo "::error::The background purge failed"
+              cat "${expansion_dir}/expansion.log"
+              exit 1
+            fi
+            sleep 5
+          done
+          echo "::error::The background purge did not finish within 10 minutes"
+          cat "${expansion_dir}/expansion.log"
+          exit 1
+      - name: Check /nix volume
+        env:
+          HATCHET_PROTOCOL: ${{ matrix.hatchet-protocol }}
+        run: bash ./.github/actions/this/.github/scripts/check-nix-volume.sh "${HATCHET_PROTOCOL}"
+  ubuntu-slim:
+    name: unsupported container runner on ubuntu-slim
+    runs-on: ubuntu-slim
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          path: ./.github/actions/this
+      - name: Purge
+        id: purge
+        uses: ./.github/actions/this
+        with:
+          witness-carnage: true
+      - name: Check that the workflow continues
+        env:
+          NIX_SIZE_BYTES: ${{ steps.purge.outputs.nix-size-bytes }}
+          ROOT_FREE_BYTES: ${{ steps.purge.outputs.root-free-bytes }}
+        run: |
+          if [[ -n "${NIX_SIZE_BYTES}" || -n "${ROOT_FREE_BYTES}" ]]; then
+            echo "::error::The action did not skip on ubuntu-slim, because its outputs are not empty"
+            exit 1
+          fi
+          fstype="$(findmnt -n -o FSTYPE --mountpoint /nix 2>/dev/null | tail -n 1 || true)"
+          if [[ "${fstype}" == "btrfs" ]]; then
+            echo "::error::/nix is a Btrfs mount on ubuntu-slim, so the action did not skip"
+            exit 1
+          fi
+          echo "The action skipped on ubuntu-slim and the workflow continues"
+  # Apple silicon only. Few macOS runners run at once, so keep the matrix small.
+  macos:
+    name: ${{ matrix.installer }} (${{ matrix.hatchet-protocol }}) on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        os: [macos-15, macos-26]
+        hatchet-protocol: [holster, carve, cleave, rampage]
+        installer: [determinate-nix-action]
+        include:
+          - os: macos-26
+            hatchet-protocol: holster
+            installer: cachix-nix-action
+          - os: macos-26
+            hatchet-protocol: rampage
+            installer: cachix-nix-action
+          - os: macos-26
+            hatchet-protocol: holster
+            installer: nix-quick-install
+          # Not rampage: it removes Homebrew, and with it the gtar that
+          # nix-quick-install-action needs.
+          - os: macos-26
+            hatchet-protocol: cleave
+            installer: nix-quick-install
+      fail-fast: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          path: ./.github/actions/this
+      - name: Purge
+        id: purge
+        uses: ./.github/actions/this
+        with:
+          hatchet-protocol: ${{ matrix.hatchet-protocol }}
+          witness-carnage: true
+      - name: Check the runner
+        env:
+          HATCHET_PROTOCOL: ${{ matrix.hatchet-protocol }}
+          ROOT_FREE_BYTES: ${{ steps.purge.outputs.root-free-bytes }}
+        run: bash ./.github/actions/this/.github/scripts/check-macos.sh "${HATCHET_PROTOCOL}" "${ROOT_FREE_BYTES}"
+      - uses: DeterminateSystems/determinate-nix-action@main
+        if: matrix.installer == 'determinate-nix-action'
+      - uses: step-security/cachix-install-nix-action@v32
+        if: matrix.installer == 'cachix-nix-action'
+      - uses: step-security/nix-quick-install-action@v35
+        if: matrix.installer == 'nix-quick-install'
+      - name: Nix
+        env:
+          HELLO: ${{ matrix.installer == 'determinate-nix-action' && 'https://flakehub.com/f/NixOS/nixpkgs/*#hello' || 'nixpkgs#hello' }}
+        run: |
+          nix --version
+          # Build a package to ensure the Nix store is functional
+          nix build "${HELLO}"
+  macos-background-purge:
+    name: background purge (rampage) on macos-26
+    runs-on: macos-26
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          path: ./.github/actions/this
+      - name: Purge
+        id: purge
+        uses: ./.github/actions/this
+        with:
+          hatchet-protocol: rampage
+          witness-carnage: false
+      - uses: DeterminateSystems/determinate-nix-action@main
+      - name: Nix
+        run: |
+          nix --version
+          # Build a package whilst the purge runs in the background
+          nix build "https://flakehub.com/f/NixOS/nixpkgs/*#hello"
+      - name: Wait for the background purge
+        timeout-minutes: 11
+        run: |
+          expansion_dir="${HOME}/.expansion"
+          # The purge writes purge_seconds when it exits, after all_done on
+          # success. Check every 5 seconds for at most 10 minutes.
+          for _ in $(seq 1 120); do
+            if [[ -s "${expansion_dir}/purge_seconds" ]]; then
+              if [[ -e "${expansion_dir}/all_done" ]]; then
+                echo "The background purge finished in $(cat "${expansion_dir}/purge_seconds") seconds"
+                exit 0
+              fi
+              echo "::error::The background purge failed"
+              cat "${expansion_dir}/expansion.log"
+              exit 1
+            fi
+            sleep 5
+          done
+          echo "::error::The background purge did not finish within 10 minutes"
+          cat "${expansion_dir}/expansion.log"
+          exit 1
+      - name: Check the runner
+        env:
+          ROOT_FREE_BYTES: ${{ steps.purge.outputs.root-free-bytes }}
+        run: bash ./.github/actions/this/.github/scripts/check-macos.sh rampage "${ROOT_FREE_BYTES}"
+  # xcode-27 is the macOS 27 preview image until GitHub adds macos-27. It is
+  # a preview, so it is not in the needs of sentinel and never blocks a merge.
+  macos-preview:
+    name: determinate-nix-action (rampage) on ${{ matrix.os }} preview
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        os: [xcode-27]
+        hatchet-protocol: [rampage]
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          path: ./.github/actions/this
+      - name: Purge
+        id: purge
+        uses: ./.github/actions/this
+        with:
+          hatchet-protocol: ${{ matrix.hatchet-protocol }}
+          witness-carnage: true
+      - name: Check the runner
+        env:
+          HATCHET_PROTOCOL: ${{ matrix.hatchet-protocol }}
+          ROOT_FREE_BYTES: ${{ steps.purge.outputs.root-free-bytes }}
+        run: bash ./.github/actions/this/.github/scripts/check-macos.sh "${HATCHET_PROTOCOL}" "${ROOT_FREE_BYTES}"
+      - uses: DeterminateSystems/determinate-nix-action@main
+      - name: Nix
+        run: |
+          nix --version
+          # Build a package to ensure the Nix store is functional
+          nix build "https://flakehub.com/f/NixOS/nixpkgs/*#hello"
+  unsupported-os:
+    name: unsupported runner on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        # Intel macOS skips, because Nixpkgs is deprecating x86_64-darwin
+        os: [macos-15-intel, windows-latest]
+      fail-fast: false
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          path: ./.github/actions/this
+      - name: Purge
+        id: purge
+        uses: ./.github/actions/this
+        with:
+          hatchet-protocol: cleave
+      - name: Check that the workflow continues
+        shell: bash
+        env:
+          NIX_SIZE_BYTES: ${{ steps.purge.outputs.nix-size-bytes }}
+          ROOT_FREE_BYTES: ${{ steps.purge.outputs.root-free-bytes }}
+        run: |
+          if [[ -n "${NIX_SIZE_BYTES}" || -n "${ROOT_FREE_BYTES}" ]]; then
+            echo "::error::The action did not skip on ${RUNNER_OS}, because its outputs are not empty"
+            exit 1
+          fi
+          # This job does not install Nix, so /nix exists only if the action ran
+          if [[ -e /nix ]]; then
+            echo "::error::/nix exists on ${RUNNER_OS}, so the action did not skip"
+            exit 1
+          fi
+          echo "The action skipped on ${RUNNER_OS} and the workflow continues"
+  lint:
+    name: lint
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Install actionlint
+        env:
+          ACTIONLINT_VERSION: '1.7.12'
+          # From actionlint_1.7.12_checksums.txt in the release
+          ACTIONLINT_SHA256: '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8'
+        run: |
+          tarball="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          actionlint_dir="$(mktemp --directory)"
+          curl --fail --silent --show-error --location --retry 3 \
+            -o "${actionlint_dir}/${tarball}" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${tarball}"
+          if ! echo "${ACTIONLINT_SHA256}  ${actionlint_dir}/${tarball}" | sha256sum --check --quiet --strict -; then
+            echo "::error::The actionlint ${ACTIONLINT_VERSION} download does not match the expected SHA-256 ${ACTIONLINT_SHA256}"
+            exit 1
+          fi
+          tar -xzf "${actionlint_dir}/${tarball}" -C "${actionlint_dir}" actionlint
+          sudo install -m 0755 "${actionlint_dir}/actionlint" /usr/local/bin/actionlint
+          rm -rf "${actionlint_dir}"
+      - name: Lint
+        run: |
+          actionlint --version
+          shellcheck --version
+          yq --version
+          .github/scripts/lint.sh
+  sentinel:
+    name: "👁️ Sentinel"
+    if: always()
+    needs: [determinate-nix-action, nix-quick-install, cachix-nix-action, background-purge, macos, macos-background-purge, ubuntu-slim, unsupported-os, lint]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Check results
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "${NEEDS}"
+          if ! jq -e 'all(.[]; .result == "success")' <<< "${NEEDS}" > /dev/null; then
+            echo "::error::One or more test jobs did not succeed"
+            exit 1
+          fi
